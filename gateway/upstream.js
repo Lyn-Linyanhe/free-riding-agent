@@ -221,6 +221,94 @@ function accountPersistCooling(account) {
 }
 
 /**
+ * 上游**风控临时限制**的冷却时长。
+ *
+ * ── 为什么不能按普通限流冷却 60 秒（2026-12-09 实测）──────────────
+ * 小浣熊的 200109 文案是「检测到异常调用或非官方客户端访问，账号已临时
+ * 限制使用，限制将在几小时后自动解除」。按普通 429 冷却 60 秒 → 一分钟后
+ * 引擎又把请求打给同一个被封的号（实测同一账号 23:46:03 / 23:47:04 /
+ * 23:47:08 连续三跳），请求每次都白打，还把风控观察期拖长。
+ * 默认 45 分钟：上游说「几小时后自动解除、期间不支持提前恢复」，所以多试
+ * 几次不会延长限制；45 分钟一轮意味着限制一解除，最多 45 分钟内就恢复，
+ * 同时避免 60 秒级重打。可用 FREELOAD_RISK_COOLDOWN_MINUTES 覆盖。
+ */
+const RISK_CONTROL_COOLDOWN_MS = (() => {
+  const minutes = Number(process.env.FREELOAD_RISK_COOLDOWN_MINUTES);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 45 * 60_000;
+})();
+
+/** 风控类 429 的文案特征（小浣熊 200109 / 「临时限制使用」）。 */
+const RISK_CONTROL_429_RE = /200109|临时限制使用|异常调用或非官方客户端访问/;
+
+export function isRiskControl429(message) {
+  return RISK_CONTROL_429_RE.test(String(message || ""));
+}
+
+/**
+ * 单号每分钟请求上限（防风控）。
+ *
+ * ── 为什么需要（2026-12-09 实测）─────────────────────────────────
+ * 粘性策略会一直用「到期最早」的那个号；客户端一轮对话会连发很多请求
+ * （工具调用、子代理），实测**单号 3.5 分钟 45 次（≈13 次/分钟）**就触发
+ * 小浣熊「异常调用」风控，半小时内三个号先后被临时限制，模型整体 503
+ * ——用户看到的就是「用着用着断掉」。
+ *
+ * 超限的那次请求**临时**分给下一个可用号，粘性目标不变：低频时仍保持
+ * 缓存热，只有高频（风控要命的时候）才分散。0 = 关闭。
+ */
+const RATE_CAP_PER_MINUTE = (() => {
+  const n = Number(process.env.FREELOAD_RATE_CAP_PER_MINUTE);
+  return Number.isFinite(n) && n >= 0 ? n : 6;
+})();
+const RATE_WINDOW_MS = 60_000;
+const dispatchWindow = new Map(); // accountId → number[]（最近 60s 的派发时刻）
+
+/** 该账号最近 60 秒被派发了多少次（顺带清理过期样本）。 */
+export function recentDispatchCount(accountId, now = Date.now()) {
+  const list = dispatchWindow.get(accountId);
+  if (!list || !list.length) return 0;
+  const cutoff = now - RATE_WINDOW_MS;
+  let keep = 0;
+  while (keep < list.length && list[keep] < cutoff) keep += 1;
+  if (keep) list.splice(0, keep);
+  if (!list.length) { dispatchWindow.delete(accountId); return 0; }
+  return list.length;
+}
+
+/** 记一次派发。 */
+export function noteDispatch(accountId, now = Date.now()) {
+  const list = dispatchWindow.get(accountId) || [];
+  list.push(now);
+  if (list.length > 1000) list.splice(0, list.length - 1000);
+  dispatchWindow.set(accountId, list);
+}
+
+/**
+ * 粘性账号已达频率上限时，挑一个可接的备选账号（纯函数，便于测试）。
+ *
+ * 过滤口径与主选号一致：停用 / 凭据失效 / 冷却中 / 额度耗尽 都不算候选；
+ * 锁定 provider 时只在同 provider 内挑（跨渠道比较没有意义）。
+ * 返回候选里最近 60 秒派发最少的那个；全都满员返回 null（继续用当前号，
+ * 宁可高频也不拒请求）。
+ */
+export function rateCapAlternate(current, available, pinnedProvider = null) {
+  if (RATE_CAP_PER_MINUTE <= 0 || !current?.id) return null;
+  if (recentDispatchCount(current.id) < RATE_CAP_PER_MINUTE) return null;
+  const candidates = (available || []).filter((a) =>
+    a && a.id && a.id !== current.id &&
+    a.enabled !== false &&
+    a.status !== "credential_invalid" &&
+    !isCooling(a.id) &&
+    !accountPersistCooling(a) &&
+    !isAccountQuotaExhausted(a) &&
+    (!pinnedProvider || a.provider === pinnedProvider) &&
+    recentDispatchCount(a.id) < RATE_CAP_PER_MINUTE);
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => recentDispatchCount(a.id) - recentDispatchCount(b.id));
+  return candidates[0];
+}
+
+/**
  * 「无号可跳」账本：accountId → 该账号失败后**是否还有别的号能接**。
  *
  * ── 为什么需要（2026-11-24 用户反馈）──────────────────────
@@ -870,6 +958,11 @@ async function classifySpecialThrownError({
     return { action: "continue", error: fail(504, "upstream_timeout", "上游响应超时") };
   }
   if (errStatus === 429) {
+    if (isRiskControl429(errMessage)) {
+      setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+      logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+      return { action: "continue", error: fail(429, "upstream_rate_limited", errMessage) };
+    }
     const textSaysQuota = QUOTA_TEXT_RE.test(errMessage);
     if (isQuotaExhaustion429(account, null, err) || textSaysQuota) {
       setCooldown(account.id, quotaExhaustedCooldownMs(account));
@@ -1262,6 +1355,9 @@ export async function callChatUpstream(opts) {
     }
 
     let picked = null;
+    // 锁定 provider 的作用域要跨出下面的 sticky 块：频率闸门换号时
+    // 也必须留在同一个渠道内。
+    let pinnedProvider = null;
     if (sessionKey) {
       const binding = sessions.get(sessionKey);
       if (binding && binding.untilMs > Date.now()) {
@@ -1301,7 +1397,7 @@ export async function callChatUpstream(opts) {
       const stickUsable = Boolean(stickAccount) && !isCooling(stickAccount.id);
       // 锁定 provider：粘性记录有效时只在同 provider 的账号里挑，
       // 避免「跨 provider 按到期时间比较」把会话甩到另一个渠道。
-      const pinnedProvider = stickUsable ? stickAccount.provider : null;
+      pinnedProvider = stickUsable ? stickAccount.provider : null;
       const pool = pinnedProvider
         ? available.filter((a) => a.provider === pinnedProvider)
         : available;
@@ -1325,6 +1421,21 @@ export async function callChatUpstream(opts) {
           at: accountUrgencyAt(picked.account),
         });
       }
+    }
+    // ── 频率闸门（2026-12-09 风控实测）────────────────────────────
+    // 粘性账号这一分钟已经打满 → 本次请求临时分给备选号；**不改粘性目标**，
+    // 低频时下次仍回到原账号（缓存保持热）。全都没满员就继续用当前号。
+    if (picked) {
+      const alt = rateCapAlternate(picked.account, available, pinnedProvider);
+      if (alt) {
+        try {
+          const swapped = selectAccount([alt], modelInfo.providerIds, keyringKey);
+          if (swapped) picked = swapped;
+        } catch {
+          /* 取不到备选凭据就继续用当前号 */
+        }
+      }
+      noteDispatch(picked.account.id);
     }
     if (!picked) {
       throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号");
@@ -1633,7 +1744,11 @@ export async function callChatUpstream(opts) {
       } else if (special.status === 429) {
         // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
         // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
-        if (isQuotaExhaustion429(account, special)) {
+        if (isRiskControl429(message)) {
+          setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+          lastError = fail(429, "upstream_rate_limited", message);
+          logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+        } else if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
           lastError = fail(429, "upstream_quota", message);
           logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
@@ -1907,6 +2022,14 @@ export async function callChatUpstream(opts) {
       // Bonus Pack 2 到后天 09:58…），用 quotaExhaustedCooldownMs 取该号
       // 最近的将来重置点。
       const limitedText = await res.text().catch(() => "");
+      // 风控临时限制（小浣熊 200109「几小时后自动解除」）先判：按普通
+      // 限流只冷却 60s 会让引擎每分钟重打同一个被封的号。
+      if (isRiskControl429(limitedText)) {
+        setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+        lastError = fail(429, "upstream_rate_limited", "上游风控临时限制账号");
+        logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+        continue;
+      }
       const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);
       if (isQuotaExhaustion429(account, res) || textSaysQuota) {
         setCooldown(account.id, quotaExhaustedCooldownMs(account));
@@ -2403,7 +2526,11 @@ async function callGroupUpstream(opts, group) {
           // 429 分两种：额度用完 → 冷却到该号自己的重置时刻；真·限流 → 60 秒。
           // 适配器抛错时可以用 err.quotaExhausted = true 显式标注（见
           // isQuotaExhaustion429 的注释），这里一并认。
-          if (err?.quotaExhausted === true || isQuotaExhaustion429(account)) {
+          if (isRiskControl429(message)) {
+            setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+            lastError = fail(429, "upstream_rate_limited", message);
+            logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+          } else if (err?.quotaExhausted === true || isQuotaExhaustion429(account)) {
             setCooldown(account.id, quotaExhaustedCooldownMs(account));
             lastError = fail(429, "upstream_quota", message);
             logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
@@ -2569,7 +2696,11 @@ async function callGroupUpstream(opts, group) {
       } else if (special.status === 429) {
         // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
         // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
-        if (isQuotaExhaustion429(account, special)) {
+        if (isRiskControl429(message)) {
+          setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+          lastError = fail(429, "upstream_rate_limited", message);
+          logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+        } else if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
           lastError = fail(429, "upstream_quota", message);
           logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
@@ -2782,6 +2913,14 @@ async function callGroupUpstream(opts, group) {
       // 429 分两种：额度用完 → 冷却到该号自己的重置时刻；真·限流 → retry-after。
       // 判据三层见非分组路径同名分支的注释（适配器标记 > 渠道白名单 > 响应文案）。
       const limitedText = await res.text().catch(() => "");
+      // 风控临时限制（小浣熊 200109「几小时后自动解除」）先判：按普通
+      // 限流只冷却 60s 会让引擎每分钟重打同一个被封的号。
+      if (isRiskControl429(limitedText)) {
+        setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+        lastError = fail(429, "upstream_rate_limited", "上游风控临时限制账号");
+        logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+        continue;
+      }
       const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);
       if (isQuotaExhaustion429(account, res) || textSaysQuota) {
         setCooldown(account.id, quotaExhaustedCooldownMs(account));

@@ -21,12 +21,13 @@
     "check:modal-smoke": "node scripts/check-modal-smoke.mjs",
     "check:accounts-actions": "node scripts/check-accounts-actions.mjs",
     "check:quota-source": "node scripts/check-quota-single-source.mjs",
-    "check": "node --test && node scripts/check-frontend-contract.mjs && node scripts/check-demo-css.mjs && node scripts/find-missing-app-css.mjs && node scripts/check-modal-smoke.mjs && node scripts/check-accounts-actions.mjs && node scripts/check-quota-single-source.mjs && node scripts/check-page-lifecycle.mjs && node scripts/check-regression.mjs",
+    "check": "node --test && node scripts/check-frontend-contract.mjs && node scripts/check-demo-css.mjs && node scripts/find-missing-app-css.mjs && node scripts/check-modal-smoke.mjs && node scripts/check-accounts-actions.mjs && node scripts/check-quota-single-source.mjs && node scripts/check-page-lifecycle.mjs && node scripts/check-regression.mjs && node scripts/check-upstream-risk.mjs",
     "check:demo-css": "node scripts/check-demo-css.mjs",
     "check:lifecycle": "node scripts/check-page-lifecycle.mjs",
     "check:regression": "node scripts/check-regression.mjs",
     "check:regression:browser": "node scripts/check-regression-browser.mjs",
-    "smoke:prod": "node scripts/smoke-prod.mjs"
+    "smoke:prod": "node scripts/smoke-prod.mjs",
+    "check:upstream-risk": "node scripts/check-upstream-risk.mjs"
   },
   "keywords": [
     "llm-gateway",

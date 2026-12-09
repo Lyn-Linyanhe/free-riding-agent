@@ -42,6 +42,7 @@ check-*.mjs
 #   而 AGENTS.md 又要求「护栏全绿才能部署」，等于流程自锁。
 #   只放行这一个具体文件，不放开整个 check-*.mjs 家族。
 !scripts/check-purge-effectiveness.mjs
+!scripts/check-upstream-risk.mjs
 
 # 部署 / 运维脚本
 ssh-*.mjs
