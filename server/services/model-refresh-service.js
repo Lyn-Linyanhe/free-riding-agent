@@ -191,15 +191,12 @@ export function parseXiaohuanxiongModels(json) {
 }
 
 async function fetchXiaohuanxiongModels(token) {
+  // 身份头必须与真实对话同源（见 gateway/xiaohuanxiong.js 的
+  // xiaohuanxiongDesktopHeaders 说明）：旧 UA 拉到的是另一份目录，
+  // 里面列出的模型名发出去会被上游静默回落并照常扣积分。
+  const { xiaohuanxiongDesktopHeaders } = await import("../../gateway/xiaohuanxiong.js");
   const res = await directFetch("https://xiaohuanxiong.com/api/web/llm/v2/model_catalog", {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-      "X-Client-Platform": "desktop-windows",
-      "X-Client-Version": "v1.0.0",
-      "X-Raccoon-Language": "zh",
-      "User-Agent": "xhx2api/0.1.0",
-    },
+    headers: xiaohuanxiongDesktopHeaders(token),
     signal: AbortSignal.timeout(20000),
   });
   const json = await res.json().catch(() => null);

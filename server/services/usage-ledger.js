@@ -89,11 +89,9 @@ async function xhxSpent(account, token) {
   const cached = await readLedgerCache(account.id);
   if (cached?.fresh) return { spent: cached.spent, cached: true };
 
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    Accept: "application/json",
-    "User-Agent": "xhx2api/0.1.0",
-  };
+  // 与真实对话同源的桌面身份（见 gateway/xiaohuanxiong.js）。
+  const { xiaohuanxiongDesktopHeaders } = await import("../../gateway/xiaohuanxiong.js");
+  const headers = xiaohuanxiongDesktopHeaders(token);
   const LIMIT = 500;
   let spent = cached?.spent || 0;
   const cursor = cached?.lastLedgerId || null;

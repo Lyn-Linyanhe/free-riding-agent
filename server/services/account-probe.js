@@ -231,8 +231,10 @@ async function callModelList(providerId, token, account) {
     return { ok: Array.isArray(list) && list.length > 0 ? true : null, httpStatus: 200, models: list?.length || 0 };
   }
   if (providerId === "xiaohuanxiong") {
+    // 探活也走真实桌面身份：旧头拿到的是另一份目录，判「有效」的依据会失真。
+    const { xiaohuanxiongDesktopHeaders } = await p("xiaohuanxiong.js");
     const res = await directFetch("https://xiaohuanxiong.com/api/web/llm/v2/model_catalog", {
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      headers: xiaohuanxiongDesktopHeaders(token),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     if (res.status === 401 || res.status === 403) {

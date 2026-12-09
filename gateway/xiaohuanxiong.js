@@ -127,6 +127,22 @@ function desktopHeaders(token, deviceId = "") {
   };
 }
 
+/**
+ * 供「目录刷新 / 账号探活」这类旁路调用复用的桌面头。
+ *
+ * ── 为什么必须复用（2026-12-09 实测）─────────────────────────────
+ * model-refresh-service 与 account-probe 各自手写了一套头，且仍在用旧伪造身份
+ * （`User-Agent: xhx2api/0.1.0`、`X-Client-Version: v1.0.0`）。上游按 UA 分目录：
+ * 旧 UA 拉到的是 `sn-deepseek-v4-1-flash`，而真实可用的是
+ * `sn-deepseek-v4-1-flash-1017` —— 目录里列出的名字发出去会被静默回落到默认
+ * 模型并照常扣积分（本次实测就是这样烧了 1 分）。
+ *
+ * 所以旁路调用必须和真实对话用同一套身份。这里只暴露头，不暴露派生细节。
+ */
+export function xiaohuanxiongDesktopHeaders(token, { deviceId = "" } = {}) {
+  return desktopHeaders(token, deviceId);
+}
+
 /** 设备绑定请求体。字段名与取值照官方客户端（desktop-windows / Windows 10 19045）。 */
 const DEVICE_PLATFORM = "desktop-windows";
 const DEVICE_OS = "windows";
