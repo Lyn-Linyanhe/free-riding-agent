@@ -95,10 +95,9 @@ async function claimOne(a) {
         if (t === "领取积分") { await b.click(); clicked = true; break; }
       }
       if (!clicked) {
-        // 没有「领取积分」按钮有两种可能：今日已领 / 本号无资格。
-        // 页面里直接问上游拿 status，别让日志靠猜（旧引擎的跳过文案
-        // 一律写「未绑定设备」，误导排查）。
-        const status = await page.evaluate(async (bearer) => {
+        // 没有「领取积分」按钮有两种可能：今日已领 / 本号无资格（或凭据过期
+        // 被踢回登录页）。页面里直接问上游拿 status，别让日志靠猜。
+        const probe = await page.evaluate(async (bearer) => {
           try {
             // 网页端自己也是带 Authorization 调的（只带 cookie 会 401
             // AUTH_ACCESS_TOKEN_MISSING），这里照抄。
@@ -106,12 +105,18 @@ async function claimOne(a) {
               credentials: "include",
               headers: { Authorization: "Bearer " + bearer },
             });
-            const j = await r.json();
-            return String(j?.data?.daily_point_claim?.status || "");
-          } catch { return ""; }
+            const j = await r.json().catch(() => null);
+            return { http: r.status, code: j?.code ?? null,
+                     status: String(j?.data?.daily_point_claim?.status || "") };
+          } catch { return { http: 0, code: null, status: "" }; }
         }, tok);
-        if (status === "claimed") return "claimed";
-        return status ? `skip(${status})` : "skip";
+        if (probe.status === "claimed") return "claimed";
+        if (probe.status) return `skip(${probe.status})`;
+        // 200001 = AUTH_ACCESS_TOKEN_MISSING/失效：存库的 access_token 过期，
+        // 需要引擎先刷新。报失败，不能含糊成「跳过」——否则定时任务天天
+        // 绿着，实际一分没领。
+        if (probe.http === 401 || probe.code === 200001) return "fail(凭据过期:需引擎刷新token)";
+        return "skip";
       }
 
       let slider = null;
