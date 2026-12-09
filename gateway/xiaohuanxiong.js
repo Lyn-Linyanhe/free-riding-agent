@@ -18,6 +18,16 @@ const SETTING_URL = `${ORIGIN}/api/web/office/v3/setting_info`;
 const BALANCE_URL = `${ORIGIN}/api/web/points/v1/balance`;
 const BILLS_URL = `${ORIGIN}/api/web/points/v1/bills`;
 const BILLS_V2_URL = `${ORIGIN}/api/web/points/v2/bills`;
+//: 每日积分**领取**：2026-12 起上游改成两段式（prepare 拿 claim_token → claim 确认）。
+//: setting_info 的 `daily_point_claim.status` 是权威状态源（claimable / claimed）。
+//: 旧实现只读 setting_info 的 point_grant_popups，于是永远报「已签到」却从没领过。
+const DAILY_CLAIM_PREPARE_URL = `${ORIGIN}/api/web/points/v2/daily-claim/prepare`;
+const DAILY_CLAIM_URL = `${ORIGIN}/api/web/points/v2/daily-claim`;
+//: captcha_param 空串会被判 400 100000（请求体非法，连验证码校验都到不了）；
+//: 任意非空串才能拿到真正的判定结果（1000201/1000202 = 验证码不通过）。
+const CLAIM_CAPTCHA_PLACEHOLDER = "x";
+const CLAIM_CAPTCHA_CODES = new Set([1000201, 1000202]);
+const CLAIM_ALREADY_CODE = 1000204;
 // 可信设备绑定与保活。上游只有这两个端点能「认下」一台设备；
 // 不发绑定就等于每次都以「陌生设备」出现（见 bindDevice 的说明）。
 const DEVICE_BIND_URL = `${ORIGIN}/api/web/auth/v1/devices_current_bind`;
@@ -161,7 +171,16 @@ const DEVICE_OS_VERSION = "10.0.19045";
  * （实测是 `100002`）。那不是失败 —— 语义上「这个会话已经有设备」正是我们要的，
  * 当成错误会让批量补绑把健康号报成失败、本地状态也补不上。
  *
- * @returns {{ ok: boolean, deviceId?: string, alreadyBound?: boolean, message?: string }}
+ * ── 返回值里 deviceId 是**客户端** id，不是上游的（2026-12-09 修正）──────
+ * 上游回的是它自己分配的 `device_id`（实测形态 `dev<uuid>-<uuid>`），
+ * 而 `client_device_id` 是我们发过去的那份（uid 派生，UUIDv4 形态）。
+ * 要持久化的是**客户端** id：后续请求的 `X-Client-Device-ID` 与 UA 内嵌
+ * `Raccoon-Device-ID` 都要复用它。把服务端 id 回填进 meta.deviceId 会让
+ * 下一次请求拿「服务端设备号」冒充「客户端设备号」，身份直接错位。
+ * 上游那份放 `upstreamDeviceId` 仅供排查。
+ *
+ * @returns {{ ok: boolean, deviceId?: string, upstreamDeviceId?: string,
+ *             alreadyBound?: boolean, message?: string }}
  */
 export async function bindDevice(token, { deviceId = "" } = {}) {
   const resolved = desktopDeviceId(token, deviceId);
@@ -188,7 +207,8 @@ export async function bindDevice(token, { deviceId = "" } = {}) {
     const code = responseCode(resp);
     const boundId = String(resp?.data?.device_id || resp?.data?.client_device_id || "").trim();
     if (code === 100002 || /already|已绑|exist/i.test(String(resp?.message || ""))) {
-      return { ok: true, deviceId: boundId || resolved, alreadyBound: true, message: "该会话已有设备（幂等成功）" };
+      return { ok: true, deviceId: resolved, upstreamDeviceId: boundId || null,
+               alreadyBound: true, message: "该会话已有设备（幂等成功）" };
     }
     if (code != null && code !== 0) {
       return { ok: false, message: resp?.message || `设备绑定 code=${code}` };
@@ -196,7 +216,7 @@ export async function bindDevice(token, { deviceId = "" } = {}) {
     if (!boundId) {
       return { ok: false, message: `上游没有返回 device_id: ${String(text).slice(0, 120)}` };
     }
-    return { ok: true, deviceId: boundId };
+    return { ok: true, deviceId: resolved, upstreamDeviceId: boundId };
   } catch (err) {
     return { ok: false, message: err.message || "设备绑定失败" };
   }
@@ -549,7 +569,27 @@ async function hasTodayPositiveBill(token, deviceId = "") {
   }
 }
 
-/** 每日签到：setting_info 触发发放；可选以当日账单入账为成功判据。 */
+/**
+ * 每日签到 / 每日积分领取。
+ *
+ * ── 2026-12 上游改了签到模型（旧实现因此从未真正领过）──────────────
+ * 旧实现把 `GET setting_info` 当成「触发发放」，再读 `point_grant_popups`。
+ * 现行接口是一个**显式领取**流程：
+ *
+ *     GET  setting_info                → data.daily_point_claim.status
+ *                                        claimable = 今天还能领（含 points）
+ *                                        claimed   = 今天已领
+ *     POST points/v2/daily-claim/prepare → {claim_token, points}
+ *     POST points/v2/daily-claim         → {claim_token, captcha_param}
+ *                                          → data.status == "claimed"
+ *
+ * `captcha_param` 是阿里云滑块凭证。空串会被判 400 100000（请求体非法），
+ * 任意非空占位值才能拿到真正的判定：1000201/1000202 = 验证码不通过（只能
+ * 网页端手动领），1000204 = 今日已领（并发重放）。
+ *
+ * 因此本函数顺序是「新流程优先、旧路径兜底」：`daily_point_claim` 存在就
+ * 走领取；字段缺失（老账号/上游回退）才回落到原来的 popups + 当日账单判据。
+ */
 export async function xiaohuanxiongCheckin(token, { verifyBills = true, deviceId = "" } = {}) {
   try {
     const { res, body, text } = await requestJson(SETTING_URL, {
@@ -562,6 +602,26 @@ export async function xiaohuanxiongCheckin(token, { verifyBills = true, deviceId
       return { status: "failed", message: body?.message || `code=${body.code}` };
     }
     const data = body?.data || {};
+
+    // ── 新流程：显式领取 ────────────────────────────────────────
+    const claim = data.daily_point_claim;
+    if (claim && typeof claim === "object") {
+      const claimStatus = String(claim.status || "");
+      if (claimStatus === "claimed") {
+        return { status: "already", message: "今日已签到（上游 status=claimed）" };
+      }
+      if (claimStatus !== "claimable") {
+        // 停用 / 未开始等其它状态：不硬领，如实说明原因。
+        return {
+          status: "skipped",
+          message: `今日积分不可领取（status=${claimStatus || "未知"}）`,
+          raw: text.slice(0, 200),
+        };
+      }
+      return await claimDailyPoints(token, deviceId, claim);
+    }
+
+    // ── 旧路径兜底：popups / toast / 当日账单 ────────────────────
     const popups = Array.isArray(data.point_grant_popups) ? data.point_grant_popups : [];
     const toast = data.point_grant_toast;
     const granted = popups.length > 0 || (toast != null && toast !== "");
@@ -584,6 +644,83 @@ export async function xiaohuanxiongCheckin(token, { verifyBills = true, deviceId
   } catch (err) {
     return { status: "failed", message: err.message || "签到请求失败" };
   }
+}
+
+/**
+ * 执行一次每日积分领取（prepare → claim）。
+ *
+ * 拆出来是因为流程有三段、每段失败语义不同：prepare 拿不到 token 是上游
+ * 协议异常（不能重试到死），claim 的验证码类业务码是「只能网页端手动领」
+ * （重试无意义），1000204 是「已领」（按成功收口）。
+ */
+async function claimDailyPoints(token, deviceId, claim) {
+  const expected = Number(claim?.points);
+  const prepared = await requestJson(DAILY_CLAIM_PREPARE_URL, {
+    method: "POST",
+    headers: { ...desktopHeaders(token, deviceId), "Content-Type": "application/json" },
+    body: "{}",
+  });
+  if (!prepared.res.ok) {
+    return { status: "failed", message: `领取准备失败：${prepared.body?.message || `HTTP ${prepared.res.status}`}` };
+  }
+  const prepCode = responseCode(prepared.body);
+  if (prepCode != null && prepCode !== 0) {
+    if (prepCode === CLAIM_ALREADY_CODE) {
+      return { status: "already", message: "今日已签到" };
+    }
+    return { status: "failed", message: `领取准备被拒：${prepared.body?.message || `code=${prepCode}`}` };
+  }
+  const claimToken = String(prepared.body?.data?.claim_token || "").trim();
+  if (!claimToken) {
+    return { status: "failed", message: "领取准备没有返回 claim_token" };
+  }
+
+  const claimed = await requestJson(DAILY_CLAIM_URL, {
+    method: "POST",
+    headers: { ...desktopHeaders(token, deviceId), "Content-Type": "application/json" },
+    body: JSON.stringify({ claim_token: claimToken, captcha_param: CLAIM_CAPTCHA_PLACEHOLDER }),
+  });
+  const code = responseCode(claimed.body);
+  if (code === CLAIM_ALREADY_CODE) {
+    return { status: "already", message: "今日已签到（上游称已领取）" };
+  }
+  if (code != null && CLAIM_CAPTCHA_CODES.has(code)) {
+    return {
+      status: "failed",
+      message: "领取需要人机验证，只能在小浣熊网页端手动领取",
+      detail: { claim_code: code },
+    };
+  }
+  if (!claimed.res.ok || (code != null && code !== 0)) {
+    return {
+      status: "failed",
+      message: `领取失败：${claimed.body?.message || `HTTP ${claimed.res.status}`}${code != null ? `（code=${code}）` : ""}`,
+      detail: { claim_code: code },
+    };
+  }
+  const result = claimed.body?.data || {};
+  const granted = Number(result.granted_points);
+  if (String(result.status || "") !== "claimed") {
+    // 上游回了 200 但状态不是 claimed：不能当成功，否则面板显示已签、实际没钱。
+    return {
+      status: "failed",
+      message: `领取未确认（status=${result.status || "未知"}）`,
+      detail: { claim_status: result.status || null },
+    };
+  }
+  const points = Number.isFinite(granted)
+    ? granted
+    : (Number.isFinite(expected) ? expected : null);
+  return {
+    status: "checked-in",
+    message: points != null ? `签到成功 +${points} 积分` : "签到成功",
+    ...(points != null ? { points } : {}),
+    detail: {
+      granted_points: Number.isFinite(granted) ? granted : null,
+      available_points: result.available_points ?? null,
+      business_date: result.business_date || null,
+    },
+  };
 }
 
 function desktopRewardTotal(grants) {
