@@ -18,6 +18,10 @@ const SETTING_URL = `${ORIGIN}/api/web/office/v3/setting_info`;
 const BALANCE_URL = `${ORIGIN}/api/web/points/v1/balance`;
 const BILLS_URL = `${ORIGIN}/api/web/points/v1/bills`;
 const BILLS_V2_URL = `${ORIGIN}/api/web/points/v2/bills`;
+// 可信设备绑定与保活。上游只有这两个端点能「认下」一台设备；
+// 不发绑定就等于每次都以「陌生设备」出现（见 bindDevice 的说明）。
+const DEVICE_BIND_URL = `${ORIGIN}/api/web/auth/v1/devices_current_bind`;
+const DEVICE_HEARTBEAT_URL = `${ORIGIN}/api/web/auth/v1/devices_current_heartbeat`;
 
 /**
  * 桌面端身份头 + UA。
@@ -41,30 +45,164 @@ const DESKTOP_UA_BASE =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
   "raccoon-work/1.1.5 Chrome/128.0.0.0 Electron/32.0.0 Safari/537.36";
 
-/** 稳定的设备指纹：同一账号每次都发同一个，避免被当成「新设备」。 */
-function desktopDeviceId(token) {
+/**
+ * 稳定的设备指纹：**按账号**派生，不按 token。
+ *
+ * ── 为什么不能用 token 派生（2026-12-09 修正）─────────────────────
+ * 旧实现是 `sha256("raccoon-desktop:" + token)`。小浣熊的 access token 每次
+ * refresh 都换一枚，于是同一个账号的 device id 跟着 token 一起漂：
+ *
+ *     第 1 次 token → d0a87582ebf88d977f84033e73df7ed9
+ *     第 2 次 token → 5c3b46a992ad5311b00587d868801ea5
+ *     第 3 次 token → 43d586584dffe7607015c6a26a9cb06a
+ *
+ * 上游看到的是「同一枚凭据不断声明新设备」，正是风控最敏感的形态
+ * （本项目 11 月两次封号，第一次就是设备/指纹关联）。注释写着「避免被当成
+ * 新设备」，实现上却每轮续期漂一次。
+ *
+ * 现在改用 JWT 的 `sub`（形如 `pu-01a1e...`，账号级、永不变化）派生：
+ * token 轮换不影响，重启不影响，多副本也不影响。
+ *
+ * 上游若已为这个账号下发过 device_id（`account.meta.deviceId`），优先用那份 ——
+ * 重新派生等于换设备，会把已绑定的号打成「新设备」。派生只在没有既有值时兜底。
+ *
+ * 派生形态照 AgentHub 号池的既有算法（`sha256("agenthub:raccoon:" + uid)`
+ * → 8-4-4-4-12，第 13 位固定 4、第 17 位固定 a），这样从别的号池导入时指纹不漂移。
+ */
+const DEVICE_ID_PREFIX = "agenthub:raccoon:";
+
+function accountUidOf(token) {
+  const payload = jwtPayloadObject(token);
+  const sub = payload?.sub;
+  return typeof sub === "string" ? sub.trim() : "";
+}
+
+function deriveDeviceIdFromUid(uid) {
+  const seed = createHash("sha256")
+    .update(DEVICE_ID_PREFIX + (uid || "anon"))
+    .digest("hex");
+  return `${seed.slice(0, 8)}-${seed.slice(8, 12)}-4${seed.slice(13, 16)}-a${seed.slice(17, 20)}-${seed.slice(20, 32)}`;
+}
+
+/**
+ * 设备 id 的唯一出口。
+ *
+ * 优先级：显式传入（账号已绑定的 deviceId）> JWT sub 派生 > token 派生兜底。
+ * 最后那档只在 token 不是合法 JWT 时才会走到（例如粘贴的是整段 cookie），
+ * 此时没有更好的账号级标识可用。
+ */
+function desktopDeviceId(token, explicitDeviceId = "") {
+  const explicit = String(explicitDeviceId || "").trim();
+  if (explicit) return explicit;
+  const uid = accountUidOf(token);
+  if (uid) return deriveDeviceIdFromUid(uid);
   return createHash("sha256").update(`raccoon-desktop:${String(token || "")}`).digest("hex").slice(0, 32);
 }
 
-function desktopUserAgent(token) {
-  const deviceId = desktopDeviceId(token);
+function desktopUserAgent(token, explicitDeviceId = "") {
+  const deviceId = desktopDeviceId(token, explicitDeviceId);
   return `${DESKTOP_UA_BASE} Raccoon-Platform=desktop-windows Raccoon-Version=1.1.5 Raccoon-Device-ID=${deviceId}`;
 }
 
-function desktopHeaders(token) {
+/**
+ * 桌面端请求头。
+ *
+ * `deviceId` 从调用方传下来（账号 meta 里的既有值）；不传则按账号派生。
+ * 两者都拿不到时退回 token 派生 —— 见 `desktopDeviceId` 的说明。
+ */
+function desktopHeaders(token, deviceId = "") {
+  const resolved = desktopDeviceId(token, deviceId);
   return {
     Authorization: `Bearer ${token}`,
     Accept: "application/json",
     // 服务端判定「桌面端」看的是 UA 内嵌参数（见上）
-    "User-Agent": desktopUserAgent(token),
+    "User-Agent": desktopUserAgent(token, resolved),
     // 官方 1.1.5 桌面端 package.clientName + requestHeaders.js。
     "X-Client-Name": "raccoon-work",
     "X-Client-Platform": "desktop-windows",
     "X-Client-Version": "1.1.5",
     "X-Client-Page": "background",
-    "X-Client-Device-ID": desktopDeviceId(token),
+    "X-Client-Device-ID": resolved,
     "X-Raccoon-Language": "zh",
   };
+}
+
+/** 设备绑定请求体。字段名与取值照官方客户端（desktop-windows / Windows 10 19045）。 */
+const DEVICE_PLATFORM = "desktop-windows";
+const DEVICE_OS = "windows";
+const DEVICE_OS_VERSION = "10.0.19045";
+
+/**
+ * 把当前设备绑定为这个账号的可信设备，返回上游认下的 device_id。
+ *
+ * ── 为什么必须显式调用、不能自动跑（2026-12-09）─────────────────
+ * Coding2API 的技术文档记了一条硬约束：**重复 bind 会被判
+ * `device_session_mismatch` 并永久锁死**，只有 `session_needs_bind` 为真时才该绑。
+ * 所以这里不做「每次请求前顺手绑一下」，只给账号导入 / 人工修复提供一个入口，
+ * 由调用方自己决定时机；已绑定的号（meta.deviceId 有值）不该再进来。
+ *
+ * 上游对「已经绑过」的返回不是 2xx：它用 200 状态码包一个业务码
+ * （实测是 `100002`）。那不是失败 —— 语义上「这个会话已经有设备」正是我们要的，
+ * 当成错误会让批量补绑把健康号报成失败、本地状态也补不上。
+ *
+ * @returns {{ ok: boolean, deviceId?: string, alreadyBound?: boolean, message?: string }}
+ */
+export async function bindDevice(token, { deviceId = "" } = {}) {
+  const resolved = desktopDeviceId(token, deviceId);
+  const body = {
+    client_device_id: resolved,
+    client_device_id_source: "unknown",
+    client_platform: DEVICE_PLATFORM,
+    client_version: "1.1.5",
+    device_name: `DESKTOP-${resolved.replace(/-/g, "").slice(0, 7).toUpperCase()}`,
+    os: DEVICE_OS,
+    os_version: DEVICE_OS_VERSION,
+    application: "desktop",
+    push_permission: "unknown",
+  };
+  try {
+    const { res, body: resp, text } = await requestJson(DEVICE_BIND_URL, {
+      method: "POST",
+      headers: { ...desktopHeaders(token, resolved), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      return { ok: false, message: resp?.message || `设备绑定 HTTP ${res.status}` };
+    }
+    const code = responseCode(resp);
+    const boundId = String(resp?.data?.device_id || resp?.data?.client_device_id || "").trim();
+    if (code === 100002 || /already|已绑|exist/i.test(String(resp?.message || ""))) {
+      return { ok: true, deviceId: boundId || resolved, alreadyBound: true, message: "该会话已有设备（幂等成功）" };
+    }
+    if (code != null && code !== 0) {
+      return { ok: false, message: resp?.message || `设备绑定 code=${code}` };
+    }
+    if (!boundId) {
+      return { ok: false, message: `上游没有返回 device_id: ${String(text).slice(0, 120)}` };
+    }
+    return { ok: true, deviceId: boundId };
+  } catch (err) {
+    return { ok: false, message: err.message || "设备绑定失败" };
+  }
+}
+
+/**
+ * 设备保活心跳。
+ *
+ * 绑完不心跳，上游可能把设备判成离线。失败静默：保活是辅助能力，
+ * 它挂了不该影响聊天与签到。
+ */
+export async function deviceHeartbeat(token, { deviceId = "" } = {}) {
+  try {
+    const { res } = await requestJson(DEVICE_HEARTBEAT_URL, {
+      method: "POST",
+      headers: { ...desktopHeaders(token, deviceId), "Content-Type": "application/json" },
+      body: JSON.stringify({ client_device_id: desktopDeviceId(token, deviceId) }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 async function requestJson(url, init = {}) {
@@ -81,7 +219,7 @@ async function requestJson(url, init = {}) {
 }
 
 /** 聊天：原样转发 OpenAI 请求，强制流式。 */
-export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId }) {
+export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId, deviceId = "" }) {
   let body;
   try {
     body = JSON.parse(bodyBuffer.toString("utf8"));
@@ -93,7 +231,7 @@ export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId }) {
   return fetchWithHeadersTimeout(CHAT_URL, {
     method: "POST",
     headers: {
-      ...desktopHeaders(token),
+      ...desktopHeaders(token, deviceId),
       "Content-Type": "application/json",
       Accept: "text/event-stream",
     },
@@ -253,10 +391,10 @@ function todayString() {
   return new Date().toISOString().slice(0, 10);
 }
 
-async function hasTodayPositiveBill(token) {
+async function hasTodayPositiveBill(token, deviceId = "") {
   try {
     const { res, body } = await requestJson(`${BILLS_URL}?paging.limit=20&paging.offset=0`, {
-      headers: desktopHeaders(token),
+      headers: desktopHeaders(token, deviceId),
     });
     if (!res.ok) return false;
     const items = body?.data?.items || [];
@@ -270,10 +408,10 @@ async function hasTodayPositiveBill(token) {
 }
 
 /** 每日签到：setting_info 触发发放；可选以当日账单入账为成功判据。 */
-export async function xiaohuanxiongCheckin(token, { verifyBills = true } = {}) {
+export async function xiaohuanxiongCheckin(token, { verifyBills = true, deviceId = "" } = {}) {
   try {
     const { res, body, text } = await requestJson(SETTING_URL, {
-      headers: desktopHeaders(token),
+      headers: desktopHeaders(token, deviceId),
     });
     if (!res.ok) {
       return { status: "failed", message: body?.message || `HTTP ${res.status}` };
@@ -286,7 +424,7 @@ export async function xiaohuanxiongCheckin(token, { verifyBills = true } = {}) {
     const toast = data.point_grant_toast;
     const granted = popups.length > 0 || (toast != null && toast !== "");
     if (verifyBills && !granted) {
-      const credited = await hasTodayPositiveBill(token);
+      const credited = await hasTodayPositiveBill(token, deviceId);
       if (!credited) {
         return { status: "already", message: "今日未检测到新积分入账（可能已领取）" };
       }
@@ -329,13 +467,13 @@ function desktopRewardTotal(grants) {
  * 而是**每次都带桌面 UA 请求 setting_info**，让服务端去判定并发奖，
  * 再用积分明细确认到账。
  */
-export async function xiaohuanxiongDesktopReward(token) {
+export async function xiaohuanxiongDesktopReward(token, { deviceId = "" } = {}) {
   try {
-    const before = await fetchPointGrants(token).catch(() => ({ grants: [] }));
+    const before = await fetchPointGrants(token, { deviceId }).catch(() => ({ grants: [] }));
     const previous = desktopRewardTotal(before.grants);
 
     // 这一步就是「打开桌面端」：桌面 UA + 桌面头请求 setting_info
-    const { res, body, text } = await requestJson(SETTING_URL, { headers: desktopHeaders(token) });
+    const { res, body, text } = await requestJson(SETTING_URL, { headers: desktopHeaders(token, deviceId) });
     if (!res.ok) {
       return { status: "failed", message: body?.message || `桌面端登录奖励读取失败（HTTP ${res.status}）` };
     }
@@ -349,7 +487,7 @@ export async function xiaohuanxiongDesktopReward(token) {
     const popupPoints = desktopPopups.reduce((sum, p) => sum + (Number(p?.points) || 0), 0);
 
     // 再对一次账：popups 有值但明细还没刷出来时也能确认
-    const after = await fetchPointGrants(token).catch(() => ({ grants: [] }));
+    const after = await fetchPointGrants(token, { deviceId }).catch(() => ({ grants: [] }));
     const total = desktopRewardTotal(after.grants);
     // ── 只能报**本次新到账**的量 ──────────────────────────────
     // 旧实现写成 `Math.max(total - previous, popupPoints)`：
@@ -390,14 +528,14 @@ export async function xiaohuanxiongDesktopReward(token) {
   }
 }
 
-async function fetchPointGrants(token, { pageLimit = 100, maxPages = 20 } = {}) {
+async function fetchPointGrants(token, { pageLimit = 100, maxPages = 20, deviceId = "" } = {}) {
   const grants = [];
   let cursor = "";
   let truncated = false;
   for (let page = 0; page < maxPages; page += 1) {
     const params = new URLSearchParams({ "paging.limit": String(pageLimit), type: "income" });
     if (cursor) params.set("cursor", cursor);
-    const { res, body } = await requestJson(`${BILLS_V2_URL}?${params}`, { headers: desktopHeaders(token) });
+    const { res, body } = await requestJson(`${BILLS_V2_URL}?${params}`, { headers: desktopHeaders(token, deviceId) });
     if (!res.ok) throw new Error(body?.message || `积分明细 HTTP ${res.status}`);
     if (body?.code != null && Number(body.code) !== 0) throw new Error(body?.message || `积分明细 code=${body.code}`);
     const data = body?.data || {};
@@ -419,13 +557,13 @@ async function fetchPointGrants(token, { pageLimit = 100, maxPages = 20 } = {}) 
 }
 
 /** 积分余额与收入明细（官方 v2 账单含每笔 grant_at/expire_at）。 */
-export async function xiaohuanxiongBalance(token) {
+export async function xiaohuanxiongBalance(token, { deviceId = "" } = {}) {
   try {
-    const { res, body } = await requestJson(BALANCE_URL, { headers: desktopHeaders(token) });
+    const { res, body } = await requestJson(BALANCE_URL, { headers: desktopHeaders(token, deviceId) });
     if (!res.ok) throw new Error(body?.message || `HTTP ${res.status}`);
     if (body?.code != null && Number(body.code) !== 0) throw new Error(body?.message || `code=${body.code}`);
     const data = body?.data || {};
-    const { grants, truncated } = await fetchPointGrants(token);
+    const { grants, truncated } = await fetchPointGrants(token, { deviceId });
     const num = (v) => (v == null || v === "" ? null : Number(v));
     return {
       available: num(data.available_points),

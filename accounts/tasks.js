@@ -329,16 +329,16 @@ export async function minimaxSignin(token) {
   }
 }
 
-/** 小浣熊每日积分领取。 */
-export async function xiaohuanxiongCheckinTask(token) {
+/** 小浣熊每日积分领取。meta.deviceId 让已绑定的号沿用上游下发的那份指纹。 */
+export async function xiaohuanxiongCheckinTask(token, meta = {}) {
   const { xiaohuanxiongCheckin } = await import("../gateway/xiaohuanxiong.js");
-  return xiaohuanxiongCheckin(token);
+  return xiaohuanxiongCheckin(token, { deviceId: meta.deviceId || "" });
 }
 
 /** 小浣熊桌面端登录奖励：用收入明细核验永久积分是否真正到账。 */
-export async function xiaohuanxiongDesktopRewardTask(token) {
+export async function xiaohuanxiongDesktopRewardTask(token, meta = {}) {
   const { xiaohuanxiongDesktopReward } = await import("../gateway/xiaohuanxiong.js");
-  return xiaohuanxiongDesktopReward(token);
+  return xiaohuanxiongDesktopReward(token, { deviceId: meta.deviceId || "" });
 }
 
 /**

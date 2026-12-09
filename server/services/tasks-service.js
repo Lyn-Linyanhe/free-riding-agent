@@ -331,14 +331,14 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     }
   } else if (family === "xiaohuanxiong") {
     if (!wanted || wanted.has("xhxCheckin")) {
-      result.tasks.xhxCheckin = await runTask("xhxCheckin", () => xiaohuanxiongCheckinTask(token));
+      result.tasks.xhxCheckin = await runTask("xhxCheckin", () => xiaohuanxiongCheckinTask(token, target.meta || {}));
     }
     // 桌面端登录奖励：以前只在显式点名 xhxDesktopReward 时才跑（`wanted && …`），
     // 于是默认的每日任务是**从来不会去领**的 —— 这跟「桌面端首次登录会送」的
     // 实际机制对不上。领取动作本身只是带桌面 UA 请求一次 setting_info，
     // 成本极低且按天幂等，所以改为和签到一样默认执行。
     if (!wanted || wanted.has("xhxDesktopReward")) {
-      result.tasks.xhxDesktopReward = await runTask("xhxDesktopReward", () => xiaohuanxiongDesktopRewardTask(token));
+      result.tasks.xhxDesktopReward = await runTask("xhxDesktopReward", () => xiaohuanxiongDesktopRewardTask(token, target.meta || {}));
     }
   } else if (family === "loomy") {
     // Loomy 的「签到」= 每日首次登录刷新赠送积分（上游没有独立签到接口）。

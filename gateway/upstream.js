@@ -983,7 +983,9 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
     return callKimiCodeResponsesChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
   }
   if (provider.id === "xiaohuanxiong") {
-    return callXiaohuanxiongChat({ token, bodyBuffer, modelId });
+    // deviceId 来自账号 meta（已绑定的号沿用上游下发值），
+    // 缺省时通道内部按 JWT sub 派生 —— 见 gateway/xiaohuanxiong.js::desktopDeviceId。
+    return callXiaohuanxiongChat({ token, bodyBuffer, modelId, deviceId: account?.meta?.deviceId || "" });
   }
   if (provider.id === "lobsterai") {
     // LobsterAI：/api/proxy/v1/chat/completions，OpenAI 形 SSE。

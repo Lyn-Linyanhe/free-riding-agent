@@ -1584,9 +1584,11 @@ export async function zcodeQuota(account, token) {
   };
 }
 
-export async function xhxQuota(token) {
+export async function xhxQuota(token, meta = {}) {
   const { xiaohuanxiongBalance } = await import("../../gateway/xiaohuanxiong.js");
-  const data = await xiaohuanxiongBalance(token);
+  // deviceId 从账号 meta 传下去：已绑定的号必须沿用上游下发的那份，
+  // 重新派生等于换设备（见 gateway/xiaohuanxiong.js::desktopDeviceId）。
+  const data = await xiaohuanxiongBalance(token, { deviceId: meta.deviceId || "" });
   if (data.error) throw new Error(data.error);
   const total = Number(data.available) || 0;
   const now = Date.now();
@@ -2176,7 +2178,7 @@ export async function queryAllQuotas() {
         const { monkeycodeBalance } = await import("../../gateway/monkeycode.js");
         result = await withTimeout(() => monkeycodeBalance(account.provider, token, account.meta || {}));
       }
-      else if (base.family === "xiaohuanxiong") result = await withTimeout(() => xhxQuota(token));
+      else if (base.family === "xiaohuanxiong") result = await withTimeout(() => xhxQuota(token, account.meta || {}));
       else if (base.family === "trae") result = await withTimeout(() => traeQuota(token, account.meta || {}));
       else if (base.family === "qoder") result = await withTimeout(() => qoderQuota(account, token));
       else if (base.family === "qwenwork") {
