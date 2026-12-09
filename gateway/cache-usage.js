@@ -17,27 +17,88 @@ const num = (v) => {
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
 
+/** 字段存在且是数字（含 0）才算「上报过」；null / 缺失 / 非数字都算没报。 */
+const reportedNum = (v) => {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
 /**
  * 从任意形态的 usage 对象里读出缓存读取 / 写入量。
+ *
+ * ── `cachedReported` 为什么必须单独给（2026-12-09 实测）──────────
+ * 上游对「缓存」有两种完全不同的表达，而它们此前被压成同一个 0：
+ *
+ *   ① 真的没命中   → `"prompt_tokens_details": {"cached_tokens": 0}`
+ *   ② 压根没这个字段 → `"prompt_tokens_details": {}`（小浣熊实测就是这种）
+ *   ③ 整条 usage 都没有 → 上游没回 usage
+ *
+ * 小浣熊的 `sn-deepseek-v4-1-flash-1017` 实测回的是 ②：空对象。旧实现读成
+ * `cachedTokens: 0`，下游于是把它当「命中 0%」记进调用记录 —— 而实际上游只是
+ * 没告诉我们。这正是 xhx2api 那边 2026-12 专门修过的同一个坑（那里叫
+ * `cached_reported`），本仓库此前没有这个区分。
+ *
+ * 三者的下游语义不同：
+ *   ① 命中率 0%，可以参与统计
+ *   ② 缓存未知，不能算进命中率分母，界面上应显示「未知」而不是 0%
+ *   ③ 整条 usage 缺失，token 数本身也不可信
+ *
  * @param {object|null|undefined} usage
- * @returns {{cachedTokens:number, cacheCreationTokens:number}}
+ * @returns {{cachedTokens:number, cacheCreationTokens:number, cachedReported:boolean, creationReported:boolean, usagePresent:boolean}}
  */
 export function readCacheTokens(usage) {
-  if (!usage || typeof usage !== "object") return { cachedTokens: 0, cacheCreationTokens: 0 };
-  const cachedTokens =
-    num(usage.prompt_tokens_details?.cached_tokens) ||
-    num(usage.cached_tokens) ||
-    num(usage.cache_read_input_tokens) ||
-    num(usage.prompt_cache_hit_tokens) ||      // DeepSeek
-    num(usage.cachedContentTokenCount) ||      // Gemini
-    num(usage.cacheReadInputTokens) ||
-    0;
-  const cacheCreationTokens =
-    num(usage.cache_creation_input_tokens) ||
-    num(usage.prompt_tokens_details?.cache_creation_tokens) ||
-    num(usage.cacheCreationInputTokens) ||
-    0;
-  return { cachedTokens, cacheCreationTokens };
+  if (!usage || typeof usage !== "object") {
+    return {
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      cachedReported: false,
+      creationReported: false,
+      usagePresent: false,
+    };
+  }
+  // 逐个候选字段探测：命中任一「存在且是数字」即视为上报过（哪怕值是 0）。
+  const cachedCandidates = [
+    usage.prompt_tokens_details?.cached_tokens,
+    usage.cached_tokens,
+    usage.cache_read_input_tokens,
+    usage.prompt_cache_hit_tokens,        // DeepSeek
+    usage.cachedContentTokenCount,        // Gemini
+    usage.cacheReadInputTokens,
+  ];
+  const creationCandidates = [
+    usage.cache_creation_input_tokens,
+    usage.prompt_tokens_details?.cache_creation_tokens,
+    usage.cacheCreationInputTokens,
+  ];
+
+  let cachedTokens = 0;
+  let cachedReported = false;
+  for (const raw of cachedCandidates) {
+    const n = reportedNum(raw);
+    if (n === null) continue;
+    cachedReported = true;
+    // 多个字段同时出现时取最大（与旧实现 `a || b || c` 的语义一致：
+    // 非零优先；这里额外保留「全 0 也算上报」的信息）。
+    if (n > cachedTokens) cachedTokens = n;
+  }
+
+  let cacheCreationTokens = 0;
+  let creationReported = false;
+  for (const raw of creationCandidates) {
+    const n = reportedNum(raw);
+    if (n === null) continue;
+    creationReported = true;
+    if (n > cacheCreationTokens) cacheCreationTokens = n;
+  }
+
+  return {
+    cachedTokens,
+    cacheCreationTokens,
+    cachedReported,
+    creationReported,
+    usagePresent: true,
+  };
 }
 
 /**

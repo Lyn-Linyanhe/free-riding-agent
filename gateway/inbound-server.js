@@ -733,6 +733,7 @@ export async function handleChatCompletions(req, res, deps) {
         completionTokens: usage.completionTokens,
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
+        cachedReported: usage.cachedReported,
         // 客户端断开 / 拒绝重试 / 复读截断 / Trae 上游错误可能同时发生：合并成 A+B，避免后者被遮蔽
         error: [
           clientDisconnected ? "client_aborted" : null,
@@ -955,6 +956,9 @@ export async function handleChatCompletions(req, res, deps) {
     completionTokens: aggregated?.usage?.completion_tokens ?? null,
     cachedTokens: aggregatedCache.cachedTokens,
     cacheCreationTokens: aggregatedCache.cacheCreationTokens,
+    // 上游是否真的报过缓存字段：false 时下游必须显示「缓存未知」，
+    // 不能把 0 当成「命中 0%」（见 cache-usage.js::readCacheTokens）。
+    cachedReported: aggregatedCache.cachedReported,
     error: aggregated?.error?.message
       || [
         retryFallback
@@ -1001,6 +1005,10 @@ function createUsageSniffer(contentType = "") {
   let completionTokens = null;
   let cachedTokens = 0;
   let cacheCreationTokens = 0;
+  // 上游到底有没有报缓存字段：null = 至今没见到任何 usage 里的缓存键。
+  // 与「报了 0」严格区分（见 cache-usage.js::readCacheTokens 的说明）。
+  let cachedReported = false;
+  let creationReported = false;
 
   const consumeFrame = (payload) => {
     const data = payload.trim();
@@ -1019,8 +1027,16 @@ function createUsageSniffer(contentType = "") {
       if (Number.isFinite(c)) completionTokens = c;
       // 缓存命中/写入量此前完全没读，导致日志与统计里看不到缓存效果。
       const cache = readCacheTokens(usage);
-      if (cache.cachedTokens > 0) cachedTokens = cache.cachedTokens;
-      if (cache.cacheCreationTokens > 0) cacheCreationTokens = cache.cacheCreationTokens;
+      // 注意不能写成 `if (cache.cachedTokens > 0)`：那样「上游明确报了 0」
+      // 会被当成「没报」，下游又回到分不清的状态。
+      if (cache.cachedReported) {
+        cachedReported = true;
+        cachedTokens = cache.cachedTokens;
+      }
+      if (cache.creationReported) {
+        creationReported = true;
+        cacheCreationTokens = cache.cacheCreationTokens;
+      }
     }
   };
 
@@ -1050,7 +1066,14 @@ function createUsageSniffer(contentType = "") {
       }
     },
     usage() {
-      return { promptTokens, completionTokens, cachedTokens, cacheCreationTokens };
+      return {
+        promptTokens,
+        completionTokens,
+        cachedTokens,
+        cacheCreationTokens,
+        cachedReported,
+        creationReported,
+      };
     },
   };
 }

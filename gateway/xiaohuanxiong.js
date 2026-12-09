@@ -228,7 +228,7 @@ export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId, device
   }
   body.model = modelId;
   body.stream = true;
-  return fetchWithHeadersTimeout(CHAT_URL, {
+  const res = await fetchWithHeadersTimeout(CHAT_URL, {
     method: "POST",
     headers: {
       ...desktopHeaders(token, deviceId),
@@ -237,6 +237,132 @@ export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId, device
     },
     body: JSON.stringify(body),
   });
+
+  if (!res.ok || !res.body) return res;
+
+  // 首帧比对回显的 model，拦下「静默回落」（见 detectModelFallback）。
+  const probe = await detectModelFallback(res, modelId);
+  if (probe.mismatch) {
+    try { await probe.reader.cancel(); } catch {}
+    return modelFallbackResponse(probe.mismatch.requested, probe.mismatch.echoed);
+  }
+  // 校验通过：把已经读掉的字节拼回去，交给下游当正常流用。
+  return rebuildStream(res, probe);
+}
+
+/**
+ * 读上游流的第一段，取出回显的 model 与已消费的字节。
+ *
+ * ── 为什么不用 res.clone()（2026-12-09 实测）──────────────────────
+ * WHATWG 流的 `tee()` 语义要求**两支都被消费或取消**才收尾。用 clone 读副本、
+ * 然后只 cancel 副本那一支，会一直挂在 `reader.cancel()` 上不返回 —— 本次实现
+ * 第一版就踩了这个坑，本地 mock 直接 unsettled top-level await。所以改成读
+ * **原流**，把读到的字节与剩余 reader 一起交回调用方重建 Response。
+ *
+ * @returns {{ mismatch: null | {requested:string, echoed:string}, head: string, reader: ReadableStreamDefaultReader }}
+ */
+async function detectModelFallback(res, requestedModel) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let head = "";
+  const want = String(requestedModel || "").trim();
+  if (!want) return { mismatch: null, head, reader };
+
+  try {
+    // 首帧通常就在第一个 chunk 里。上限 8 次读取，避免异常上游把整个回答缓冲下来。
+    for (let reads = 0; reads < 8; reads += 1) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      head += decoder.decode(value, { stream: true });
+      const echoed = echoedModelFromSse(head);
+      if (echoed) {
+        return {
+          mismatch: echoed === want ? null : { requested: want, echoed },
+          head,
+          reader,
+        };
+      }
+      // 见到收尾标记还没等到 model → 上游没回显，不判失败
+      if (head.includes("[DONE]") || head.includes('"usage"')) break;
+    }
+  } catch {
+    // 读失败不该阻断主流程：宁可放过一次回落，也不能把正常请求判死。
+  }
+  return { mismatch: null, head, reader };
+}
+
+/** 从 SSE 文本里取第一处 `"model":"..."`。 */
+function echoedModelFromSse(text) {
+  const m = /"model"\s*:\s*"([^"]+)"/.exec(text);
+  return m ? m[1] : "";
+}
+
+/**
+ * 把「已读的 head + 剩余 reader」拼成一个新的 Response。
+ *
+ * 头与状态码原样沿用，只替换 body。head 为空时直接把剩余流交回去，不做无谓包装。
+ */
+function rebuildStream(res, probe) {
+  const { head, reader } = probe;
+  if (!head) {
+    return new Response(readerStream(reader, null), {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+  }
+  return new Response(readerStream(reader, head), {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
+/** 先吐 head（已解码的文本），再续上剩余字节流。 */
+function readerStream(reader, headText) {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    async start(controller) {
+      try {
+        if (headText) controller.enqueue(encoder.encode(headText));
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          controller.enqueue(value);
+        }
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
+/**
+ * 模型回落的错误响应。
+ *
+ * 用 502 而不是 400：错的不是调用方的请求体（模型名在目录里），是上游没按
+ * 约定执行。编排层对 5xx 会换号重试 —— 换号也救不了同一个错误模型名，
+ * 但这里换号是安全的（本请求一个字节都还没下发）。错误码给客户端可读的原因，
+ * 而不是让它以为调用成功。
+ */
+function modelFallbackResponse(requested, echoed) {
+  return new Response(
+    JSON.stringify({
+      error: {
+        code: "upstream_model_fallback",
+        message:
+          `上游把模型 ${requested} 静默回落成了 ${echoed}（该模型名可能不存在或已下线）。` +
+          `本次请求已中止，未按原模型计费口径交付结果；请核对模型目录后重试。`,
+        requested_model: requested,
+        echoed_model: echoed,
+      },
+    }),
+    { status: 502, headers: { "Content-Type": "application/json" } }
+  );
 }
 
 /**
