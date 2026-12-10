@@ -25,7 +25,6 @@ process.env.FREELOAD_ACCOUNT_WINDOW_LIMIT = "3";
 const mod = await import("../gateway/upstream.js");
 const {
   isRiskControl429, noteDispatch, recentDispatchCount, overAccountBudget,
-  quotaWindowEnd,
 } = mod;
 
 const passes = [];
@@ -81,18 +80,6 @@ check("预算按窗口滚动恢复，不按分钟", () => {
   eq(overAccountBudget("acct-b", now + 4 * 3_600_000), true);
   eq(overAccountBudget("acct-b", now + 5 * 3_600_000 + 1), false);
   eq(recentDispatchCount("acct-b", now + 5 * 3_600_000 + 1), 0);
-});
-
-check("窗口边界按东八区 5 小时对齐（00/05/10/15/20）", () => {
-  // 用 UTC 构造东八区时间点，避免依赖运行机器时区。
-  const at = (h, m) => Date.UTC(2026, 11, 10, h - 8, m, 0);
-  const show = (h, m) => new Date(quotaWindowEnd(at(h, m)) + 8 * 3_600_000)
-    .toISOString().slice(11, 16);
-  eq(show(10, 56), "15:00");
-  eq(show(23, 48), "01:00");
-  eq(show(4, 59), "05:00");
-  eq(show(0, 0), "05:00");
-  eq(quotaWindowEnd(at(4, 59)) - at(4, 59), 60_000);
 });
 
 if (fails.length === 0) {

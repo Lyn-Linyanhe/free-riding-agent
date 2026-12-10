@@ -251,25 +251,20 @@ const QUOTA_WINDOW_HOURS = (() => {
 })();
 
 /**
- * 当前额度窗口的结束时刻（毫秒）。按东八区对齐窗口边界。
- * 例：10:56 → 15:00；23:48 → 次日 01:00。
+ * 200109 的实际冷却。
  *
- * 注意别直接对 epoch 取模：Unix epoch 是 1970-01-01 00:00 **UTC**，
- * 换成东八区是 08:00，那样会切出 08/13/18/23… 的错位窗口。先落到
- * 东八区的当日 00:00，再按窗口长度切。（窗口长度需整除 24，默认 5h 满足。）
+ * ── 2026-12-10/11 受控实验（两个账号）────────────────────────────
+ * 慢速（6 次/分钟）打满 50 次后第 51 次 429；随后探测：
+ *   +10m / +20m / +30m / +45m / +1h / +90m / +2h 全部 429
+ *   （+90m 已跨过 01:00 的 5 小时桶边界，仍被锁 → 不是「到边界解封」）
+ *   +5.08h 恢复 200
+ * 即：50 次之后是一个约 5 小时的封禁，与「滚动 5 小时窗口」的预测
+ * （最早一批请求在 +4.86h 老化）吻合。所以冷却直接给一个窗口长度（5h），
+ * 不再等桶边界（那会在 01:00 白撞一次 429）。
  */
-export function quotaWindowEnd(nowMs = Date.now()) {
-  const offset = 8 * 3_600_000;
-  const local = nowMs + offset; // 换成「东八区 epoch 毫秒」
-  const dayStart = Math.floor(local / 86_400_000) * 86_400_000;
-  const size = QUOTA_WINDOW_HOURS * 3_600_000;
-  return dayStart + Math.floor((local - dayStart) / size) * size + size - offset;
-}
-
-/** 200109 的实际冷却：小浣熊按窗口边界，其它渠道用固定值。 */
 function riskCooldownMs(provider) {
   if (/xiaohuanxiong/i.test(String(provider || ""))) {
-    return Math.max(60_000, quotaWindowEnd() - Date.now());
+    return ACCOUNT_WINDOW_MS;
   }
   return RISK_CONTROL_COOLDOWN_MS;
 }
