@@ -221,21 +221,58 @@ function accountPersistCooling(account) {
 }
 
 /**
- * 上游**风控临时限制**的冷却时长。
+ * 上游**200109 / 临时限制**的冷却时长。
  *
- * ── 为什么不能按普通限流冷却 60 秒（2026-12-09 实测）──────────────
- * 小浣熊的 200109 文案是「检测到异常调用或非官方客户端访问，账号已临时
- * 限制使用，限制将在几小时后自动解除」。按普通 429 冷却 60 秒 → 一分钟后
- * 引擎又把请求打给同一个被封的号（实测同一账号 23:46:03 / 23:47:04 /
- * 23:47:08 连续三跳），请求每次都白打，还把风控观察期拖长。
- * 默认 45 分钟：上游说「几小时后自动解除、期间不支持提前恢复」，所以多试
- * 几次不会延长限制；45 分钟一轮意味着限制一解除，最多 45 分钟内就恢复，
- * 同时避免 60 秒级重打。可用 FREELOAD_RISK_COOLDOWN_MINUTES 覆盖。
+ * ── 机制（2026-12-10 用三天的请求日志反推确认）───────────────────
+ * 小浣熊的「检测到异常调用或非官方客户端访问，账号已临时限制使用，限制
+ * 将在几小时后自动解除」并不是频率风控，而是**每账号每 5 小时窗口 50 次
+ * 调用的额度**：窗口按东八区对齐 00/05/10/15/20 点。
+ *
+ * 实测证据（全部按东八区本地时间）：
+ *   · 2026-12-02 桶 10:00–15:00 恰好 50 次 200，无 429；
+ *   · 2026-12-04 桶 15:00–20:00 两个账号都在第 51 次请求拿到 429；
+ *   · 2026-12-09 桶 20:00–01:00 三个账号分别在 48–50 次成功后被 429
+ *     （差额是中途中断的 499，上游已开始生成、照计额度）。
+ * 所以正确冷却不是固定 45 分钟，而是**到本窗口结束**：23:48 被限 → 01:00
+ * 解禁（等 72 分钟），20:01 被限 → 最多等 5 小时；到点必然恢复，不需要试。
+ *
+ * 其它渠道的 200109 类文案仍按固定 45 分钟兜底（可用
+ * FREELOAD_RISK_COOLDOWN_MINUTES 覆盖）。
  */
 const RISK_CONTROL_COOLDOWN_MS = (() => {
   const minutes = Number(process.env.FREELOAD_RISK_COOLDOWN_MINUTES);
   return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 45 * 60_000;
 })();
+
+/** 额度窗口长度（小时）。小浣熊实测为 5。 */
+const QUOTA_WINDOW_HOURS = (() => {
+  const hours = Number(process.env.FREELOAD_QUOTA_WINDOW_HOURS);
+  return Number.isFinite(hours) && hours > 0 ? hours : 5;
+})();
+
+/**
+ * 当前额度窗口的结束时刻（毫秒）。按东八区对齐窗口边界。
+ * 例：10:56 → 15:00；23:48 → 次日 01:00。
+ *
+ * 注意别直接对 epoch 取模：Unix epoch 是 1970-01-01 00:00 **UTC**，
+ * 换成东八区是 08:00，那样会切出 08/13/18/23… 的错位窗口。先落到
+ * 东八区的当日 00:00，再按窗口长度切。（窗口长度需整除 24，默认 5h 满足。）
+ */
+export function quotaWindowEnd(nowMs = Date.now()) {
+  const offset = 8 * 3_600_000;
+  const local = nowMs + offset; // 换成「东八区 epoch 毫秒」
+  const dayStart = Math.floor(local / 86_400_000) * 86_400_000;
+  const size = QUOTA_WINDOW_HOURS * 3_600_000;
+  return dayStart + Math.floor((local - dayStart) / size) * size + size - offset;
+}
+
+/** 200109 的实际冷却：小浣熊按窗口边界，其它渠道用固定值。 */
+function riskCooldownMs(provider) {
+  if (/xiaohuanxiong/i.test(String(provider || ""))) {
+    return Math.max(60_000, quotaWindowEnd() - Date.now());
+  }
+  return RISK_CONTROL_COOLDOWN_MS;
+}
 
 /** 风控类 429 的文案特征（小浣熊 200109 / 「临时限制使用」）。 */
 const RISK_CONTROL_429_RE = /200109|临时限制使用|异常调用或非官方客户端访问/;
@@ -959,8 +996,9 @@ async function classifySpecialThrownError({
   }
   if (errStatus === 429) {
     if (isRiskControl429(errMessage)) {
-      setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
-      logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+      const riskMs = riskCooldownMs(account.provider);
+      setCooldown(account.id, riskMs);
+      logInfo("gateway", `上游 429 风控/额度窗口：${account.id.slice(0, 12)}（冷却 ${Math.round(riskMs / 60_000)} 分钟，至窗口结束）`);
       return { action: "continue", error: fail(429, "upstream_rate_limited", errMessage) };
     }
     const textSaysQuota = QUOTA_TEXT_RE.test(errMessage);
@@ -1745,9 +1783,10 @@ export async function callChatUpstream(opts) {
         // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
         // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
         if (isRiskControl429(message)) {
-          setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+          const riskMs = riskCooldownMs(account.provider);
+          setCooldown(account.id, riskMs);
           lastError = fail(429, "upstream_rate_limited", message);
-          logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+          logInfo("gateway", `上游 429 风控/额度窗口：${account.id.slice(0, 12)}（冷却 ${Math.round(riskMs / 60_000)} 分钟，至窗口结束）`);
         } else if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
           lastError = fail(429, "upstream_quota", message);
@@ -2025,9 +2064,10 @@ export async function callChatUpstream(opts) {
       // 风控临时限制（小浣熊 200109「几小时后自动解除」）先判：按普通
       // 限流只冷却 60s 会让引擎每分钟重打同一个被封的号。
       if (isRiskControl429(limitedText)) {
-        setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+        const riskMs = riskCooldownMs(account.provider);
+        setCooldown(account.id, riskMs);
         lastError = fail(429, "upstream_rate_limited", "上游风控临时限制账号");
-        logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+        logInfo("gateway", `上游 429 风控/额度窗口：${account.id.slice(0, 12)}（冷却 ${Math.round(riskMs / 60_000)} 分钟，至窗口结束）`);
         continue;
       }
       const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);
@@ -2527,9 +2567,10 @@ async function callGroupUpstream(opts, group) {
           // 适配器抛错时可以用 err.quotaExhausted = true 显式标注（见
           // isQuotaExhaustion429 的注释），这里一并认。
           if (isRiskControl429(message)) {
-            setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+            const riskMs = riskCooldownMs(account.provider);
+            setCooldown(account.id, riskMs);
             lastError = fail(429, "upstream_rate_limited", message);
-            logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+            logInfo("gateway", `上游 429 风控/额度窗口：${account.id.slice(0, 12)}（冷却 ${Math.round(riskMs / 60_000)} 分钟，至窗口结束）`);
           } else if (err?.quotaExhausted === true || isQuotaExhaustion429(account)) {
             setCooldown(account.id, quotaExhaustedCooldownMs(account));
             lastError = fail(429, "upstream_quota", message);
@@ -2697,9 +2738,10 @@ async function callGroupUpstream(opts, group) {
         // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
         // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
         if (isRiskControl429(message)) {
-          setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+          const riskMs = riskCooldownMs(account.provider);
+          setCooldown(account.id, riskMs);
           lastError = fail(429, "upstream_rate_limited", message);
-          logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+          logInfo("gateway", `上游 429 风控/额度窗口：${account.id.slice(0, 12)}（冷却 ${Math.round(riskMs / 60_000)} 分钟，至窗口结束）`);
         } else if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
           lastError = fail(429, "upstream_quota", message);
@@ -2916,9 +2958,10 @@ async function callGroupUpstream(opts, group) {
       // 风控临时限制（小浣熊 200109「几小时后自动解除」）先判：按普通
       // 限流只冷却 60s 会让引擎每分钟重打同一个被封的号。
       if (isRiskControl429(limitedText)) {
-        setCooldown(account.id, RISK_CONTROL_COOLDOWN_MS);
+        const riskMs = riskCooldownMs(account.provider);
+        setCooldown(account.id, riskMs);
         lastError = fail(429, "upstream_rate_limited", "上游风控临时限制账号");
-        logInfo("gateway", `上游 429 风控临时限制：${account.id.slice(0, 12)}（冷却 ${Math.round(RISK_CONTROL_COOLDOWN_MS / 60_000)} 分钟，不再重打）`);
+        logInfo("gateway", `上游 429 风控/额度窗口：${account.id.slice(0, 12)}（冷却 ${Math.round(riskMs / 60_000)} 分钟，至窗口结束）`);
         continue;
       }
       const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);

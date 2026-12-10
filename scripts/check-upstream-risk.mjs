@@ -25,7 +25,7 @@ const VERBOSE = process.argv.includes("--verbose");
 process.env.FREELOAD_RATE_CAP_PER_MINUTE = "3";
 
 const mod = await import("../gateway/upstream.js");
-const { isRiskControl429, noteDispatch, recentDispatchCount, rateCapAlternate } = mod;
+const { isRiskControl429, noteDispatch, recentDispatchCount, rateCapAlternate, quotaWindowEnd } = mod;
 
 const passes = [];
 const fails = [];
@@ -120,6 +120,20 @@ check("源码里风控冷却不是 60 秒级", () => {
   // 只要 isRiskControl429 存在且被 429 分支调用即可，具体毫秒值由
   // FREELOAD_RISK_COOLDOWN_MINUTES 控制。
   eq(typeof isRiskControl429, "function");
+});
+
+check("额度窗口边界按东八区 5 小时对齐（00/05/10/15/20）", () => {
+  // 用本地时间构造时间点，避免依赖运行机器的时区。
+  const at = (h, m) => Date.UTC(2026, 11, 10, h - 8, m, 0); // 东八区 → UTC
+  const show = (h, m) => new Date(quotaWindowEnd(at(h, m)) + 8 * 3_600_000)
+    .toISOString().slice(11, 16);
+  eq(show(10, 56), "15:00");
+  eq(show(23, 48), "01:00"); // 跨天
+  eq(show(4, 59), "05:00");
+  eq(show(0, 0), "05:00");
+  // 窗口结束时冷却至少 1 分钟（边界瞬间被限也不会零冷却）
+  const justBefore = at(4, 59);
+  eq(quotaWindowEnd(justBefore) - justBefore, 60_000);
 });
 
 if (fails.length === 0) {
