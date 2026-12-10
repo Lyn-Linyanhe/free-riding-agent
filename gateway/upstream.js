@@ -282,29 +282,34 @@ export function isRiskControl429(message) {
 }
 
 /**
- * 单号每分钟请求上限（防风控）。
+ * 单账号 5 小时窗口调用额度（2026-12-10 用三天日志反推）。
  *
- * ── 为什么需要（2026-12-09 实测）─────────────────────────────────
- * 粘性策略会一直用「到期最早」的那个号；客户端一轮对话会连发很多请求
- * （工具调用、子代理），实测**单号 3.5 分钟 45 次（≈13 次/分钟）**就触发
- * 小浣熊「异常调用」风控，半小时内三个号先后被临时限制，模型整体 503
- * ——用户看到的就是「用着用着断掉」。
+ * ── 实测口径 ─────────────────────────────────────────────────────
+ * 每个账号在 50 次调用后，第 51 次返回 429 / 200109（「限制将在几小时后
+ * 自动解除」）。所有样本都是「正好 50 次后失败」，与快慢无关：
+ *   · 12-02 10:12–10:50 打满 50 次，无 429（没有第 51 次）；
+ *   · 12-04 17:13–17:52 打满 50 次，第 51 次 429；
+ *   · 12-09 20:00–01:00 三个号各 50 次（含中断的 499），第 51 次 429。
+ * 窗口长度按 5 小时（对齐 00/05/10/15/20）规划——这是不会踩雷的口径；
+ * 如果实测更短（例如 1 小时滚动），把 FREELOAD_QUOTA_WINDOW_HOURS 调小即可。
  *
- * 超限的那次请求**临时**分给下一个可用号，粘性目标不变：低频时仍保持
- * 缓存热，只有高频（风控要命的时候）才分散。0 = 关闭。
+ * ── 为什么按「预算」而不是「频率」拦 ─────────────────────────────
+ * 频率闸门（如 6 次/分钟）挡不住 50 次/小时这种额度：6 次/分钟 = 360 次/小时。
+ * 只有把「本窗口已用次数」记账、打满就把账号从候选池剔除，才能在上游
+ * 拒绝之前把请求分给别的号。打满全池时返回 503「额度耗尽」，不再制造 429。
  */
-const RATE_CAP_PER_MINUTE = (() => {
-  const n = Number(process.env.FREELOAD_RATE_CAP_PER_MINUTE);
-  return Number.isFinite(n) && n >= 0 ? n : 6;
+const ACCOUNT_WINDOW_LIMIT = (() => {
+  const n = Number(process.env.FREELOAD_ACCOUNT_WINDOW_LIMIT);
+  return Number.isFinite(n) && n >= 0 ? n : 50;
 })();
-const RATE_WINDOW_MS = 60_000;
-const dispatchWindow = new Map(); // accountId → number[]（最近 60s 的派发时刻）
+const ACCOUNT_WINDOW_MS = QUOTA_WINDOW_HOURS * 3_600_000;
+const dispatchWindow = new Map(); // accountId → number[]（窗口内的派发时刻）
 
-/** 该账号最近 60 秒被派发了多少次（顺带清理过期样本）。 */
-export function recentDispatchCount(accountId, now = Date.now()) {
+/** 该账号窗口内被派发了多少次（顺带清理过期样本）。 */
+export function recentDispatchCount(accountId, now = Date.now(), windowMs = ACCOUNT_WINDOW_MS) {
   const list = dispatchWindow.get(accountId);
   if (!list || !list.length) return 0;
-  const cutoff = now - RATE_WINDOW_MS;
+  const cutoff = now - windowMs;
   let keep = 0;
   while (keep < list.length && list[keep] < cutoff) keep += 1;
   if (keep) list.splice(0, keep);
@@ -316,33 +321,14 @@ export function recentDispatchCount(accountId, now = Date.now()) {
 export function noteDispatch(accountId, now = Date.now()) {
   const list = dispatchWindow.get(accountId) || [];
   list.push(now);
-  if (list.length > 1000) list.splice(0, list.length - 1000);
+  if (list.length > 2000) list.splice(0, list.length - 2000);
   dispatchWindow.set(accountId, list);
 }
 
-/**
- * 粘性账号已达频率上限时，挑一个可接的备选账号（纯函数，便于测试）。
- *
- * 过滤口径与主选号一致：停用 / 凭据失效 / 冷却中 / 额度耗尽 都不算候选；
- * 锁定 provider 时只在同 provider 内挑（跨渠道比较没有意义）。
- * 返回候选里最近 60 秒派发最少的那个；全都满员返回 null（继续用当前号，
- * 宁可高频也不拒请求）。
- */
-export function rateCapAlternate(current, available, pinnedProvider = null) {
-  if (RATE_CAP_PER_MINUTE <= 0 || !current?.id) return null;
-  if (recentDispatchCount(current.id) < RATE_CAP_PER_MINUTE) return null;
-  const candidates = (available || []).filter((a) =>
-    a && a.id && a.id !== current.id &&
-    a.enabled !== false &&
-    a.status !== "credential_invalid" &&
-    !isCooling(a.id) &&
-    !accountPersistCooling(a) &&
-    !isAccountQuotaExhausted(a) &&
-    (!pinnedProvider || a.provider === pinnedProvider) &&
-    recentDispatchCount(a.id) < RATE_CAP_PER_MINUTE);
-  if (!candidates.length) return null;
-  candidates.sort((a, b) => recentDispatchCount(a.id) - recentDispatchCount(b.id));
-  return candidates[0];
+/** 该账号本窗口额度是否已打满（打满后不应再派发）。 */
+export function overAccountBudget(accountId, now = Date.now()) {
+  if (ACCOUNT_WINDOW_LIMIT <= 0) return false;
+  return recentDispatchCount(accountId, now) >= ACCOUNT_WINDOW_LIMIT;
 }
 
 /**
@@ -1381,6 +1367,7 @@ export async function callChatUpstream(opts) {
         modelInfo.providerIds.includes(a.provider) &&
         !isCooling(a.id) &&
         !accountPersistCooling(a) &&
+        !overAccountBudget(a.id) &&
         !tried400.has(a.id) &&
         !triedThisRequest.has(a.id)
     ));
@@ -1393,9 +1380,6 @@ export async function callChatUpstream(opts) {
     }
 
     let picked = null;
-    // 锁定 provider 的作用域要跨出下面的 sticky 块：频率闸门换号时
-    // 也必须留在同一个渠道内。
-    let pinnedProvider = null;
     if (sessionKey) {
       const binding = sessions.get(sessionKey);
       if (binding && binding.untilMs > Date.now()) {
@@ -1435,7 +1419,7 @@ export async function callChatUpstream(opts) {
       const stickUsable = Boolean(stickAccount) && !isCooling(stickAccount.id);
       // 锁定 provider：粘性记录有效时只在同 provider 的账号里挑，
       // 避免「跨 provider 按到期时间比较」把会话甩到另一个渠道。
-      pinnedProvider = stickUsable ? stickAccount.provider : null;
+      const pinnedProvider = stickUsable ? stickAccount.provider : null;
       const pool = pinnedProvider
         ? available.filter((a) => a.provider === pinnedProvider)
         : available;
@@ -1460,21 +1444,8 @@ export async function callChatUpstream(opts) {
         });
       }
     }
-    // ── 频率闸门（2026-12-09 风控实测）────────────────────────────
-    // 粘性账号这一分钟已经打满 → 本次请求临时分给备选号；**不改粘性目标**，
-    // 低频时下次仍回到原账号（缓存保持热）。全都没满员就继续用当前号。
-    if (picked) {
-      const alt = rateCapAlternate(picked.account, available, pinnedProvider);
-      if (alt) {
-        try {
-          const swapped = selectAccount([alt], modelInfo.providerIds, keyringKey);
-          if (swapped) picked = swapped;
-        } catch {
-          /* 取不到备选凭据就继续用当前号 */
-        }
-      }
-      noteDispatch(picked.account.id);
-    }
+    // 记一次派发：额度预算按窗口内「派发次数」算（见 overAccountBudget）。
+    if (picked) noteDispatch(picked.account.id);
     if (!picked) {
       throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号");
     }
@@ -2239,7 +2210,8 @@ async function callGroupUpstream(opts, group) {
         a.enabled !== false &&
         a.status !== "credential_invalid" &&
         a.provider === member.provider &&
-        !isCooling(a.id)
+        !isCooling(a.id) &&
+        !overAccountBudget(a.id)
     ));
     if (available.length === 0) continue;
     if (group.expiryPriority !== false) {
@@ -2366,6 +2338,7 @@ async function callGroupUpstream(opts, group) {
     if (attempts >= MAX_ATTEMPTS) break;
     attempts += 1;
     triedAccounts.add(candidate.account.id);
+    noteDispatch(candidate.account.id);
     const { account, accessToken, refreshToken: rt, needsRefresh, member, index, customChannel } = candidate;
 
     /**
