@@ -269,6 +269,139 @@ function riskCooldownMs(provider) {
   return RISK_CONTROL_COOLDOWN_MS;
 }
 
+/**
+ * 每账号并发闸门（上游按「并发槽位」限流：实测约 5，超了返回短 429）。
+ *
+ * ── 为什么需要（2026-12-15 社区实测 + 本机观察）────────────────────
+ * dsh-connect 的实测：同账号并发 1~5 全 200，6 起必现 429；串行再快也不触发。
+ * 官方桌面端的 LLM 并发恒为 1，所以几乎不触发。客户端并行发工具调用时，
+ * 粘性账号会同时挂多个请求，很容易越过 5 —— 那种 429 只冷却 5~30 分钟，
+ * 看起来像「用着用着断一下」。
+ *
+ * 容量默认 4：给上游的 5 留一个余量（桌面端万一也开着）。
+ * 只在**响应体读完/取消**时才归还槽位——流式请求在生成期间一直占着上游槽。
+ * 兜底：超过 SLOT_MAX_HOLD_MS 未结束强制归还（防止没人消费的响应把槽占死）。
+ * 0 = 关闭。
+ */
+const ACCOUNT_CONCURRENCY = (() => {
+  const n = Number(process.env.FREELOAD_ACCOUNT_CONCURRENCY);
+  return Number.isFinite(n) && n >= 0 ? n : 4;
+})();
+const SLOT_MAX_HOLD_MS = (() => {
+  const n = Number(process.env.FREELOAD_SLOT_MAX_HOLD_SECONDS);
+  return Number.isFinite(n) && n > 0 ? n * 1000 : 10 * 60_000;
+})();
+const SLOT_WAIT_MS = (() => {
+  const n = Number(process.env.FREELOAD_SLOT_WAIT_SECONDS);
+  return Number.isFinite(n) && n >= 0 ? n * 1000 : 30_000;
+})();
+
+const inflightByAccount = new Map(); // accountId → 当前占用槽数
+const slotWaiters = new Map();        // accountId → [{ resolve, timer }]
+
+function onceRelease(fn) {
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    fn();
+  };
+}
+
+/** 占用一个槽；返回幂等的 release。容量 0 时返回空操作。 */
+export function acquireAccountSlot(accountId, { signal = null } = {}) {
+  const id = String(accountId || "");
+  if (ACCOUNT_CONCURRENCY <= 0 || !id) return Promise.resolve(() => {});
+  const current = inflightByAccount.get(id) || 0;
+  if (current < ACCOUNT_CONCURRENCY) {
+    inflightByAccount.set(id, current + 1);
+    return Promise.resolve(onceRelease(() => releaseAccountSlot(id)));
+  }
+  return new Promise((resolve) => {
+    const queue = slotWaiters.get(id) || [];
+    const entry = { settled: false, timer: null };
+    const settle = (release) => {
+      if (entry.settled) return;
+      entry.settled = true;
+      if (entry.timer) clearTimeout(entry.timer);
+      const idx = queue.indexOf(entry);
+      if (idx >= 0) queue.splice(idx, 1);
+      if (!queue.length) slotWaiters.delete(id);
+      resolve(release);
+    };
+    if (SLOT_WAIT_MS > 0) {
+      entry.timer = setTimeout(() => {
+        // 等到超时也没腾出槽：放行（宁可短暂超并发，也不卡死客户端）。
+        settle(() => {});
+      }, SLOT_WAIT_MS);
+      if (typeof entry.timer.unref === "function") entry.timer.unref();
+    }
+    entry.resolve = settle;
+    queue.push(entry);
+    slotWaiters.set(id, queue);
+    if (signal) {
+      const onAbort = () => settle(() => {});
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+export function releaseAccountSlot(accountId) {
+  const id = String(accountId || "");
+  if (!id) return;
+  const queue = slotWaiters.get(id);
+  while (queue && queue.length) {
+    const entry = queue[0];
+    if (entry.settled) { queue.shift(); continue; }
+    // 直接把槽转交给队首，计数不变。
+    entry.resolve(onceRelease(() => releaseAccountSlot(id)));
+    return;
+  }
+  const current = inflightByAccount.get(id) || 0;
+  if (current <= 1) inflightByAccount.delete(id);
+  else inflightByAccount.set(id, current - 1);
+}
+
+/** 当前占用槽数（测试用）。 */
+export function accountSlotCount(accountId) {
+  return inflightByAccount.get(String(accountId || "")) || 0;
+}
+
+/**
+ * 把「槽位」挂到响应体的生命周期上：读完 / 取消 / 出错 / 超时都归还。
+ * 响应体不存在（极少数空响应）时立即归还。
+ */
+export function holdSlotUntilBodyDone(response, release) {
+  const done = onceRelease(release || (() => {}));
+  const timer = setTimeout(done, SLOT_MAX_HOLD_MS);
+  if (typeof timer.unref === "function") timer.unref();
+  const finish = () => { clearTimeout(timer); done(); };
+  if (!response || !response.body) { finish(); return response; }
+  const reader = response.body.getReader();
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done: eof, value } = await reader.read();
+        if (eof) { finish(); controller.close(); return; }
+        controller.enqueue(value);
+      } catch (err) {
+        finish();
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      finish();
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 /** 风控类 429 的文案特征（小浣熊 200109 / 「临时限制使用」）。 */
 const RISK_CONTROL_429_RE = /200109|临时限制使用|异常调用或非官方客户端访问/;
 
@@ -1017,26 +1150,41 @@ async function classifySpecialThrownError({
 async function callSpecialWithRelay(args, globalRelay) {
   const providerId = args.provider?.id || "";
   const clientAbort = bindClientAbort(args.requestAborted);
+  // 每账号并发闸门（仅小浣熊）：上游按并发槽限流（实测约 5，超了短 429）。
+  // 槽位挂到响应体生命周期上——流式生成期间一直占着，读完/取消/出错才归还。
+  const gated = providerId === "xiaohuanxiong";
+  let releaseSlot = null;
   try {
+    if (gated) {
+      releaseSlot = await acquireAccountSlot(args.account?.id, { signal: clientAbort.signal });
+    }
+    let response;
+    let relayUsed = null;
     if (RELAY_UNSUPPORTED_PROVIDERS.has(providerId)) {
       // 不支持中继的渠道：建立「显式直连」作用域，保证内部 directFetch 不被
       // 外层任何残留作用域影响，同时把「为什么没走中继」记进日志。
-      const response = await runWithRelayFetch(null, () => callSpecialProvider(args), {
+      response = await runWithRelayFetch(null, () => callSpecialProvider(args), {
         relayId: null,
         provider: providerId,
         signal: clientAbort.signal,
       });
-      return { response, relay: null };
+    } else {
+      const relay = await resolveChatRelay(args.account, globalRelay);
+      const fetchFn = relay ? (url, init) => relayFetch(relay, url, init) : null;
+      response = await runWithRelayFetch(
+        fetchFn,
+        () => callSpecialProvider(args),
+        { relayId: relay?.id || null, provider: providerId, signal: clientAbort.signal },
+      );
+      relayUsed = relay;
     }
-    const relay = await resolveChatRelay(args.account, globalRelay);
-    const fetchFn = relay ? (url, init) => relayFetch(relay, url, init) : null;
-    const response = await runWithRelayFetch(
-      fetchFn,
-      () => callSpecialProvider(args),
-      { relayId: relay?.id || null, provider: providerId, signal: clientAbort.signal },
-    );
-    return { response, relay };
+    if (releaseSlot) {
+      response = holdSlotUntilBodyDone(response, releaseSlot);
+      releaseSlot = null;
+    }
+    return { response, relay: relayUsed };
   } finally {
+    if (releaseSlot) releaseSlot();
     clientAbort.dispose();
   }
 }
@@ -1650,6 +1798,8 @@ export async function callChatUpstream(opts) {
       if (forced?.accessToken) {
         token = forced.accessToken;
         logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
+        // 旧 401 响应的 body 不会有人读：先取消，归还该账号的并发槽。
+        try { await special.body?.cancel(); } catch {}
         try {
           const retried = await callSpecialWithRelay({
             provider,
@@ -2611,6 +2761,8 @@ async function callGroupUpstream(opts, group) {
       if (forced?.accessToken) {
         token = forced.accessToken;
         logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
+        // 旧 401 响应的 body 不会有人读：先取消，归还该账号的并发槽。
+        try { await special.body?.cancel(); } catch {}
         try {
           const retried = await callSpecialWithRelay({
             provider,
