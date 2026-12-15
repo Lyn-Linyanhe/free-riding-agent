@@ -18,7 +18,7 @@
 //   FREELOAD_GATEWAY_HOME=<data目录> node devtools/daily-claim.mjs
 //   ACC=8061923 ...   # 只跑某个号
 import puppeteer from "puppeteer-core";
-import { readAccounts, openOAuth, keyringKey } from "../accounts/store.js";
+import { readAccounts, openOAuth, keyringKey, updateAccountLocked } from "../accounts/store.js";
 
 const EDGE = process.env.CAPTCHA_CHROMIUM_PATH
   || "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
@@ -184,10 +184,27 @@ async function claimOne(a) {
 const accounts = (await readAccounts()).filter(
   (x) => x.provider === "xiaohuanxiong" && (!WANT || (x.label || "").includes(WANT)));
 const out = [];
+// 东八区日期（网关的 checked_in 口径就是「东八区今天」）
+const todayCST = () => new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
+
 for (const a of accounts) {
   console.log("===", a.label, "===");
-  try { out.push([a.label, await claimOne(a)]); }
-  catch (e) { out.push([a.label, "err:" + (e && e.message)]); }
+  try {
+    const status = await claimOne(a);
+    out.push([a.label, status]);
+    // 领取成功（含「今日已领」）→ 回写 meta.lastCheckin。
+    // 引擎自己不做领取（滑块只能在浏览器里过），所以这个字段只能由本脚本维护；
+    // 网关的 FRA 适配层读它判断「今天领过没有」，不写就会一直显示未签到。
+    if (status === "claimed" || status.startsWith("ok")) {
+      try {
+        await updateAccountLocked(a.id, (acc) => {
+          acc.meta = { ...(acc.meta || {}), lastCheckin: todayCST() };
+        });
+      } catch { /* 回写失败不影响领取结果 */ }
+    }
+  } catch (e) {
+    out.push([a.label, "err:" + (e && e.message)]);
+  }
 }
 console.log("\n=== 汇总 ===");
 for (const [label, st] of out) console.log(`  ${label}: ${st}`);

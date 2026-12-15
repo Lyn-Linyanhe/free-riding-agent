@@ -184,6 +184,11 @@ function accountForApi(a) {
     relayIp: a.relayIp || null,
     lastUsage,
     lastTasks: a.lastTasks || null,
+    // 设备绑定与最近签到日期：网关（gateway-hub）的 FRA 适配层用它们判断
+    // 「已绑可信设备」和「今天领过没有」。只暴露这两个具体字段，不整包
+    // 透传 meta —— meta 里还有 quotaExpiry / cooldownUntil 等内部调度状态。
+    deviceId: a.meta?.deviceId || null,
+    lastCheckin: a.meta?.lastCheckin || null,
   };
 }
 
