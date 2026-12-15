@@ -26,25 +26,42 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const WANT = process.env.ACC || null;
 const ATTEMPTS = Number(process.env.ATTEMPTS || 3);
 
-/** 人类化拖动：加速-减速 + 纵向抖动 + 末端微调 */
+/** 人类化拖动：预移动 + 长按 + 变速分段 + 过冲回正 + 释放前停顿
+ *
+ * ── 为什么要这么麻烦（2026-12-15 实测）────────────────────────────
+ * 同一个验证码（「拖到最右边」的简单滑块），3 个号秒过、8062795 连试 3 轮
+ * 全是 1000201。换成这套轨迹后一次通过 —— 上游对**风控分高的号**会严格
+ * 校验拖动行为，匀速 + 全程一个步长的"机器手"会被判定为脚本。
+ */
 async function humanDrag(page, from, to) {
-  const dx = to.x - from.x, dy = to.y - from.y;
+  const dist = to.x - from.x;
+  // 先移到滑块左侧再贴上去，制造接近目标的自然减速
+  await page.mouse.move(from.x - 20 - Math.random() * 40, from.y + (Math.random() - 0.5) * 8);
+  await sleep(120 + Math.random() * 140);
   await page.mouse.move(from.x, from.y);
-  await sleep(120 + Math.random() * 180);
+  await sleep(150 + Math.random() * 200);
   await page.mouse.down();
-  await sleep(60 + Math.random() * 90);
-  const steps = 22 + Math.floor(Math.random() * 10);
+  await sleep(140 + Math.random() * 180);
+
+  const steps = 45 + Math.floor(Math.random() * 20);
+  let lastX = from.x, lastY = from.y;
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
-    const eased = 1 - Math.pow(1 - t, 2.2);
-    await page.mouse.move(from.x + dx * eased,
-      from.y + dy * eased + Math.sin(i * 0.7) * 1.6 + (Math.random() - 0.5) * 1.2);
-    await sleep(12 + Math.random() * 26);
+    // 起步慢 → 中间匀速 → 末端收力（0.08 / 0.84 / 0.08 分段）
+    const eased = t < 0.15 ? (t / 0.15) * 0.08
+      : t > 0.85 ? 0.92 + ((t - 0.85) / 0.15) * 0.08
+      : 0.08 + ((t - 0.15) / 0.7) * 0.84;
+    const x = from.x + dist * eased + (Math.random() - 0.5) * 1.2;
+    const y = from.y + Math.sin(t * Math.PI * 3) * (0.8 + Math.random()) + (Math.random() - 0.5) * 1;
+    await page.mouse.move(x, y);
+    lastX = x; lastY = y;
+    await sleep(8 + Math.random() * 20);
   }
-  await page.mouse.move(to.x + 2, to.y + (Math.random() - 0.5) * 2);
-  await sleep(70 + Math.random() * 90);
-  await page.mouse.move(to.x, to.y);
-  await sleep(90 + Math.random() * 120);
+  // 过冲几像素再回正：人类松手前经常先越过一点
+  await page.mouse.move(to.x + 3 + Math.random() * 3, lastY + (Math.random() - 0.5) * 2);
+  await sleep(100 + Math.random() * 120);
+  await page.mouse.move(to.x, lastY);
+  await sleep(180 + Math.random() * 140);
   await page.mouse.up();
 }
 
@@ -89,6 +106,11 @@ async function claimOne(a) {
 
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       claimResp = null; verifyCode = null;
+      // 点击前先让指针在页面里自然活动几下（轨迹证据）
+      for (let i = 0; i < 3; i++) {
+        await page.mouse.move(300 + Math.random() * 600, 280 + Math.random() * 320);
+        await sleep(80 + Math.random() * 160);
+      }
       let clicked = false;
       for (const b of await page.$$("button")) {
         const t = await page.evaluate((el) => (el.textContent || "").trim(), b);
@@ -133,9 +155,11 @@ async function claimOne(a) {
       }
       if (!slider) continue;
 
-      await humanDrag(page,
-        { x: slider.sx + slider.sw / 2, y: slider.sy + 20 },
-        { x: slider.wx + slider.ww - slider.sw / 2, y: slider.sy + 20 });
+      // 起点/终点在滑块内随机取点（0.35~0.65），避免每次都点正中心
+      const fx = slider.sx + slider.sw * (0.35 + Math.random() * 0.3);
+      const fy = slider.sy + slider.sw * (0.35 + Math.random() * 0.3);
+      const tx = slider.wx + slider.ww - slider.sw * (0.35 + Math.random() * 0.3);
+      await humanDrag(page, { x: fx, y: fy }, { x: tx, y: fy });
 
       for (let i = 0; i < 30; i++) {
         await sleep(500);
