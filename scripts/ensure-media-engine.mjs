@@ -13,12 +13,20 @@
  */
 import net from "node:net";
 import { spawn } from "node:child_process";
+import { dirname } from "node:path";
 
 const XHX2API = process.env.XHX2API_EXE
   || "E:\\fascinating\\xiaohuanxiong2api\\xhx2api.exe";
 const CONFIG = process.env.XHX2API_CONFIG
   || "E:\\fascinating\\xiaohuanxiong2api\\config.json";
 const PORT = Number(process.env.XHX2API_PORT || 7867);
+
+// xhx2api 的 config 里 state_file / auth_dir / images.dir 全是相对路径
+// （./data/state.json、./auths、./data/images），所以**必须**在它自己的目录
+// 里启动。2026-12-13 踩过：spawn 不带 cwd 会继承本脚本的 cwd（free-riding-agent），
+// 于是引擎读写的是 free-riding-agent/data/state.json —— 一个空池，
+// 生图直接报「网关没有配置任何账号」。
+const ENGINE_CWD = dirname(CONFIG);
 
 function isOpen(port) {
   return new Promise((resolve) => {
@@ -39,6 +47,7 @@ try {
   } else {
     console.log("[INFO] starting image engine xhx2api ...");
     const child = spawn(XHX2API, ["-config", CONFIG], {
+      cwd: ENGINE_CWD,
       detached: true,
       stdio: "ignore",
       windowsHide: true,
